@@ -33,6 +33,7 @@ public:
         handles_ = absolute;
         origin_ = origin;
         samples_.clear();
+        offsets_.fill(0);
         previousBase_ = {};
         previousMatrix_ = {};
         lastUpdatedPixels_ = 0;
@@ -107,6 +108,14 @@ public:
                 }
             }
         }
+        // Bin only after shared edges have been resolved. Each destination
+        // belongs to exactly one bin. Rendering order is now immaterial.
+        for (const Sample &s : samples_) ++offsets_[bin(s) + 1];
+        for (int i = 0; i < TileCount; ++i) offsets_[i + 1] += offsets_[i];
+        auto next = offsets_;
+        std::vector<Sample> sorted(samples_.size());
+        for (const Sample &s : samples_) sorted[next[bin(s)]++] = s;
+        samples_.swap(sorted);
         return true;
     }
 
@@ -146,7 +155,7 @@ public:
                     const QImage &matrix = {}) {
         const bool fresh = output.size() != viewport_ ||
                            output.format() != QImage::Format_ARGB32_Premultiplied ||
-                           previousBase_.isNull();
+                           previousBase_.isNull() || output.cacheKey() != lastOutputKey_;
         if (fresh) {
             output = QImage(viewport_, QImage::Format_ARGB32_Premultiplied);
             if (output.isNull()) {
@@ -170,37 +179,31 @@ public:
             matrix.format() == QImage::Format_ARGB32_Premultiplied
                 ? matrix : matrix.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 
-        QRect changed;
-        if (!fresh) {
-            changed = changedBounds(previousBase_, currentBase);
-            const QRect matrixChange = changedBounds(previousMatrix_, currentMatrix);
-            if (changed.isEmpty()) changed = matrixChange;
-            else if (!matrixChange.isEmpty()) changed = changed.united(matrixChange);
+        Dirty dirty{};
+        if (fresh) dirty.fill(true);
+        else {
+            markChanges(previousBase_, currentBase, dirty);
+            markChanges(previousMatrix_, currentMatrix, dirty);
         }
         lastUpdatedPixels_ = 0;
-        if (!fresh && changed.isEmpty()) {
-            previousBase_ = currentBase;
-            previousMatrix_ = currentMatrix;
-            return;
+        if (std::any_of(dirty.begin(), dirty.end(), [](bool x) { return x; })) {
+            // The output is allocated above as a 32-bit QImage, so each
+            // scanline is exactly viewport_.width() pixels (already aligned).
+            auto *pixels = reinterpret_cast<uint32_t *>(output.bits());
+            const bool overlay = !currentMatrix.isNull();
+            for (int tile = 0; tile < TileCount; ++tile) {
+                if (!dirty[tile]) continue;
+                const int end = offsets_[tile + 1];
+                lastUpdatedPixels_ += end - offsets_[tile];
+                for (int i = offsets_[tile]; i < end; ++i) {
+                    const Sample &s = samples_[i];
+                    const uint32_t color = bilinear(currentBase, s);
+                    pixels[s.dst] = overlay ? over(bilinear(currentMatrix, s), color)
+                                            : color;
+                }
+            }
         }
-
-        const int left = changed.left(), right = changed.right();
-        const int top = changed.top(), bottom = changed.bottom();
-        const int width = viewport_.width();
-        const int dstStride = output.bytesPerLine()/4;
-        auto *pixels = reinterpret_cast<uint32_t *>(output.bits());
-        for (const Sample &sample : samples_) {
-            // A bilinear sample reads the 2x2 neighborhood (x..x+1,
-            // y..y+1), including adjacent samples at change boundaries.
-            if (!fresh && (sample.x > right || sample.x+1 < left ||
-                           sample.y > bottom || sample.y+1 < top))
-                continue;
-            const uint32_t baseColor = bilinear(currentBase, sample);
-            const uint32_t color = currentMatrix.isNull() ? baseColor :
-                over(bilinear(currentMatrix, sample), baseColor);
-            pixels[(sample.dst / width)*dstStride + sample.dst % width] = color;
-            ++lastUpdatedPixels_;
-        }
+        lastOutputKey_ = output.cacheKey();
         previousBase_ = currentBase;
         previousMatrix_ = currentMatrix;
     }
@@ -210,34 +213,45 @@ public:
     [[nodiscard]] qsizetype lastUpdatedPixels() const { return lastUpdatedPixels_; }
 
 private:
-    // The source image is 480x320, so a row compare is cheap compared with
-    // bilinear projection of the whole destination. Bounds include the
-    // entire changed region; an unchanged row costs one memcmp.
-    static QRect changedBounds(const QImage &previous, const QImage &current) {
-        if (previous.cacheKey() == current.cacheKey()) return {};
-        if (previous.size() != current.size() ||
-            previous.format() != current.format())
-            return QRect(0, 0, std::max(previous.width(), current.width()),
-                         std::max(previous.height(), current.height()));
-        int left = current.width(), right = -1, top = current.height(), bottom = -1;
-        const int width = current.width();
-        for (int y = 0; y < current.height(); ++y) {
-            const auto *oldRow = reinterpret_cast<const uint32_t *>(
-                previous.constScanLine(y));
-            const auto *newRow = reinterpret_cast<const uint32_t *>(
-                current.constScanLine(y));
-            if (std::memcmp(oldRow, newRow, size_t(width)*sizeof(uint32_t)) == 0)
-                continue;
-            int first = 0, last = width-1;
-            while (first < width && oldRow[first] == newRow[first]) ++first;
-            while (last >= first && oldRow[last] == newRow[last]) --last;
-            left = std::min(left, first);
-            right = std::max(right, last);
-            top = std::min(top, y);
-            bottom = y;
+    static constexpr int Tile = 16, Width = 480, Height = 320;
+    static constexpr int Columns = Width / Tile, TileCount = Columns * (Height / Tile);
+    using Dirty = std::array<bool, TileCount>;
+
+    // Compare Matrix against transparent rows when it appears or vanishes.
+    // Separate changes on opposite sides must not dirty the space between.
+    static void markChanges(const QImage &old, const QImage &image, Dirty &dirty) {
+        if (old.cacheKey() == image.cacheKey()) return;
+        const QSize expected(Width, Height);
+        if ((!old.isNull() && old.size() != expected) ||
+            (!image.isNull() && image.size() != expected)) {
+            dirty.fill(true);
+            return;
         }
-        if (right < 0) return {};
-        return QRect(QPoint(left, top), QPoint(right, bottom));
+        static constexpr std::array<uint32_t, Width> clear{};
+        for (int y = 0; y < Height; ++y) {
+            const auto *a = old.isNull() ? clear.data() :
+                reinterpret_cast<const uint32_t *>(old.constScanLine(y));
+            const auto *b = image.isNull() ? clear.data() :
+                reinterpret_cast<const uint32_t *>(image.constScanLine(y));
+            if (std::memcmp(a, b, Width * sizeof(uint32_t)) == 0) continue;
+            const int row = (y / Tile) * Columns;
+            for (int x = 0; x < Width; x += Tile) {
+                const int id = row + x / Tile;
+                const bool above = y > 0 && y % Tile == 0;
+                // Bilinear sampling reaches one pixel right and down.
+                // A left/top edge change therefore also affects the bins
+                // to its left/above, including the diagonal at a corner.
+                if (x > 0 && a[x] != b[x]) {
+                    dirty[id - 1] = true;
+                    if (above) dirty[id - Columns - 1] = true;
+                }
+                if (dirty[id] && (!above || dirty[id - Columns])) continue;
+                if (std::memcmp(a + x, b + x, Tile * sizeof(uint32_t)) != 0) {
+                    dirty[id] = true;
+                    if (above) dirty[id - Columns] = true;
+                }
+            }
+        }
     }
 
     struct Sample {
@@ -247,6 +261,11 @@ private:
         uint16_t fx;
         uint16_t fy;
     };
+
+    static int bin(const Sample &s) {
+        return (std::clamp(s.y, 0, Height - 1) / Tile) * Columns +
+               std::clamp(s.x, 0, Width - 1) / Tile;
+    }
 
     static uint32_t at(const QImage &img, int x, int y) {
         if (x < 0 || x >= img.width() || y < 0 || y >= img.height())
@@ -261,6 +280,7 @@ private:
         const uint32_t c10 = at(img, s.x+1, s.y);
         const uint32_t c01 = at(img, s.x, s.y+1);
         const uint32_t c11 = at(img, s.x+1, s.y+1);
+        if (c00 == c10 && c00 == c01 && c00 == c11) return c00;
         const uint32_t wx = s.fx, wy = s.fy;
         const uint32_t w00 = (256-wx)*(256-wy);
         const uint32_t w10 = wx*(256-wy);
@@ -298,6 +318,8 @@ private:
     Handles handles_{};
     QPointF origin_;
     std::vector<Sample> samples_;
+    std::array<int, TileCount + 1> offsets_{};
+    qint64 lastOutputKey_ = 0;
     QImage previousBase_;
     QImage previousMatrix_;
     qsizetype lastUpdatedPixels_ = 0;

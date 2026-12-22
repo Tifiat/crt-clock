@@ -28,6 +28,7 @@
 #include <QLineF>
 #include <QPainterPath>
 #include <QTimer>
+#include <array>
 #include <memory>
 #include <functional>
 #include "pet_animation.hpp"
@@ -218,8 +219,12 @@ void centered(QPainter &p, QRectF r, const QString &text, const QFont &font, QCo
 // Cache the whole clock/date/background CRT composite. Only the minute,
 // clock flicker, or an appearance-setting change invalidates this expensive
 // full-size phosphor/glow image, not each paw/motion frame.
+qint64 localMinute(const QDateTime &now) {
+    return now.date().toJulianDay() * 1440 + now.time().msecsSinceStartOfDay() / 60000;
+}
+
 struct ClockCacheKey {
-    QString minute;
+    qint64 minute = 0;
     QString clockFont;
     QColor green, dim, background;
     int timeSize = 0, dateSize = 0, brightness = 0;
@@ -238,7 +243,7 @@ public:
                                 const pet::MotionVisual &motion) {
         const auto now = QDateTime::currentDateTime();
         const ClockCacheKey key{
-            now.toString("yyyyMMddHHmm"), cfg.clockFont,
+            localMinute(now), cfg.clockFont,
             cfg.green, cfg.dim, cfg.background,
             cfg.timeFontSize, cfg.dateFontSize, cfg.brightness,
             cfg.backgroundAlpha, cfg.glow, cfg.pixelScale,
@@ -271,6 +276,28 @@ public:
         const bool absent = stockPet && pet::frame(pose).hidden &&
                             !gift.active() && musicStreamPhase < 0;
         if (absent) return clockFrame_;
+
+        // A typing loop revisits identical sprites while Matrix keeps moving.
+        // Cache only the small composited pet, independent of the minute,
+        // border, Matrix and clock flicker. Never freeze moving overlays.
+        if (stockPet && !gift.active() && musicStreamPhase < 0 &&
+            !motion.blush && !motion.streak && !motion.mirror && !motion.gait &&
+            motion.offsetX == 0.0 && motion.offsetY == 0.0 &&
+            pet::breathOffset(idleBreathPhase) == 0) {
+            const auto &sprite = sprites_.sprite(pose, tail);
+            const LayerKey layerKey{sprite.cacheKey(), cfg.glow, cfg.pixelScale};
+            for (const auto &entry : petLayers_) {
+                if (entry.key == layerKey && !entry.image.isNull()) {
+                    ++layerHits_;
+                    return compositePet(cfg, top, entry.image);
+                }
+            }
+            auto &entry = petLayers_[nextLayer_++ % petLayers_.size()];
+            entry.image = crtComposite(sprite, Qt::transparent, 0,
+                                       cfg.glow, cfg.pixelScale, false, cfg.dim);
+            entry.key = layerKey;
+            return compositePet(cfg, top, entry.image);
+        }
 
         QImage moving(W, H - cropTop, QImage::Format_ARGB32_Premultiplied);
         moving.fill(Qt::transparent);
@@ -317,6 +344,12 @@ public:
         const QImage movingCrt = crtComposite(moving, Qt::transparent, 0,
                                              cfg.glow, cfg.pixelScale, false,
                                              cfg.dim);
+        return compositePet(cfg, cropTop, movingCrt);
+    }
+
+    [[nodiscard]] quint64 layerHits() const { return layerHits_; }
+    [[nodiscard]] QImage compositePet(const Settings &cfg, int cropTop,
+                                      const QImage &movingCrt) const {
         QImage output = clockFrame_.copy();
         QPainter composite(&output);
         composite.drawImage(QPoint(0, cropTop), movingCrt);
@@ -365,6 +398,14 @@ private:
         ++clockBuilds_;
     }
 
+    struct LayerKey {
+        qint64 sprite = 0;
+        int glow = 0, scale = 0;
+        bool operator==(const LayerKey &) const = default;
+    };
+    struct Layer { LayerKey key; QImage image; };
+    std::array<Layer, 8> petLayers_{}; // Bounded to 8 × 480 × 128 × 4 bytes.
+    quint64 nextLayer_ = 0, layerHits_ = 0;
     ClockCacheKey clockKey_;
     bool validClock_ = false;
     QImage clockFrame_;
@@ -416,7 +457,7 @@ public:
 
     void updateState() {
         const qint64 now = elapsed_.elapsed();
-        keyboard_->poll(now);
+        keyboard_->poll(now, cfg_.typingResponse);
         // XFWM4 may silently move a Qt::Tool back to the active workspace,
         // particularly when a settings dialog changes window focus. Repair
         // only when the WM no longer advertises sticky/all-workspace state.
@@ -489,10 +530,16 @@ public:
             dirty = true;
         }
 
-        const auto stamp = QDateTime::currentDateTime().toString("yyyyMMddHHmm");
-        if (stamp != lastMinute_) {
-            lastMinute_ = stamp;
-            dirty = true;
+        // One local-time lookup per second. An epoch-second change also
+        // catches clock corrections and resume, even after a long suspend.
+        const qint64 second = QDateTime::currentSecsSinceEpoch();
+        if (second != lastSecond_) {
+            lastSecond_ = second;
+            const auto minute = localMinute(QDateTime::currentDateTime());
+            if (minute != lastMinute_) {
+                lastMinute_ = minute;
+                dirty = true;
+            }
         }
         // Draw only the occasional ripple band; no expensive canvas rebuild.
         if (cfg_.rippleStrength > 0 && now >= rippleDue_) {
@@ -521,6 +568,7 @@ public:
                 << " mappedWarpPixels=" << perspectiveCache_.mappedPixels()
                 << " matrixRebuilds=" << matrixRebuilds_
                 << " clockBuilds=" << canvas_.clockBuildCount()
+                << " petLayerHits=" << canvas_.layerHits()
                 << " cachedSpritesBuilt=" << canvas_.spriteBuildCount();
             renders_ = paints_ = matrixRebuilds_ = warpRebuilds_ = 0;
             renderTimeNs_ = paintTimeNs_ = warpTimeNs_ = 0;
@@ -1262,7 +1310,7 @@ private:
     qint64 flickerDue_ = 60000;
     qint64 flickerStart_ = -1;
     double clockIntensity_ = 1.0;
-    QString lastMinute_;
+    qint64 lastMinute_ = -1, lastSecond_ = -1;
     bool musicPlaying_ = false;
     int musicStreamPhase_ = -1;
     int idleBreathPhase_ = -1;

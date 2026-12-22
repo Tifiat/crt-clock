@@ -12,7 +12,7 @@ public:
     KeyboardActivity(const KeyboardActivity &) = delete;
     KeyboardActivity &operator=(const KeyboardActivity &) = delete;
 
-    void poll(qint64 monotonicMs);
+    void poll(qint64 monotonicMs, bool enabled = true);
     bool recentlyTyping(qint64 monotonicMs) const;
     quint64 pressCount() const;
 

@@ -1113,6 +1113,39 @@ int main(int argc, char **argv) {
     require(incremental.lastUpdatedPixels() == incremental.mappedPixels(),
             "geometry change must invalidate incremental image");
 
+    // Two distant changes (including a 16x16 tile corner) must not
+    // cause a projection of their large enclosing rectangle.
+    incremental.prepare(viewport, skew, QPointF(0,0));
+    incremental.renderInto(projected, baseLayer);
+    QImage remoteBase = baseLayer.copy(), remoteOverlay(480, 320, baseLayer.format());
+    remoteOverlay.fill(Qt::transparent);
+    remoteBase.setPixelColor(16, 16, QColor(77, 212, 101));
+    remoteOverlay.setPixelColor(448, 288, QColor(12, 208, 245, 180));
+    incremental.renderInto(projected, remoteBase, remoteOverlay);
+    require(projected == incremental.render(remoteBase, remoteOverlay),
+            "tile corners need diagonal bilinear neighbours");
+    require(incremental.lastUpdatedPixels() < incremental.mappedPixels() / 20,
+            "remote base and Matrix changes must stay local");
+    incremental.renderInto(projected, baseLayer);
+    require(projected == incremental.render(baseLayer) &&
+            incremental.lastUpdatedPixels() < incremental.mappedPixels() / 20,
+            "a disappearing transparent overlay only affects occupied tiles");
+
+    // Exercise every column boundary, the outer edges, and simultaneous
+    // changes to both layers. The full renderer remains the oracle.
+    for (int step = 0; step < 32; ++step) {
+        const int x = std::min(479, step * 16), y = (step * 7 % 20) * 16;
+        remoteBase.setPixelColor(x, y, QColor(255, 13 + step, 33, 187));
+        remoteOverlay.setPixelColor(479 - x, 319 - y, QColor(50, 180, 95, 160));
+        incremental.renderInto(projected, remoteBase, remoteOverlay);
+        require(projected == incremental.render(remoteBase, remoteOverlay),
+                "incremental tile output must match every full frame");
+    }
+    projected.fill(Qt::transparent);
+    incremental.renderInto(projected, remoteBase, remoteOverlay);
+    require(projected == incremental.render(remoteBase, remoteOverlay),
+            "external framebuffer changes require a fresh projection");
+
     // Curved 8-handle calibration must preserve smooth colors across all
     // four joins. Compare the same full alpha gradient with Qt's original
     // projective path, excluding only partly covered outer-edge pixels.
