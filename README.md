@@ -23,7 +23,7 @@ makepkg -si
 crt-clock
 ```
 
-Requires Qt 6 and X11; `makepkg` installs package dependencies.
+Requires Qt 6, X11 and `libxi`. On Arch, `makepkg -si` installs the missing dependencies.
 
 ## AUR package (maintainer publication)
 
@@ -64,15 +64,16 @@ To launch the widget at login, enable **Start CRT Clock automatically at login**
 ## Update
 
 ```bash
-cd ~/crt-clock
-git stash push -m "local PKGBUILD" -- PKGBUILD
-git pull --ff-only
-makepkg -Cfsi
-crt-clock --quit
+cd ~/crt-clock &&
+git stash push -m "local PKGBUILD" -- PKGBUILD &&
+git pull --ff-only &&
+makepkg -Cfsi &&
+crt-clock --quit &&
+sleep 1 &&
 setsid -f crt-clock </dev/null >/dev/null 2>&1
 ```
 
-The `stash` step protects the local `PKGBUILD` version change that `makepkg` may leave behind. Restart the widget after installation (also after adding new system fonts); calibration and configuration are retained. **Do not** run `crt-clock &` and close the terminal: a shell/terminal hangup can terminate the widget. `setsid -f` starts it in an independent session. For automatic startup, enable the XDG autostart checkbox in CRT Settings.
+The `stash` step saves any local `PKGBUILD` edits, including version changes from `makepkg`. The update uses the repository version. Your edits stay in the stash. Restart the widget after installation (also after adding new system fonts); calibration and configuration are retained. **Do not** run `crt-clock &` and close the terminal: a shell/terminal hangup can terminate the widget. `setsid -f` starts it in an independent session. For automatic startup, enable the XDG autostart checkbox in CRT Settings.
 
 A gift preview plays once in the **already running** widget through its
 single-instance IPC. It does not alter calibration/settings and does not need
@@ -201,6 +202,8 @@ During Idle, typing and a complex animation, look for one-line logs every
 six seconds beginning with `[crt-clock perf]`. The fields show redraw
 counts, average canvas composition time, average window paint time,
 Matrix recompositions and cumulative static-clock/sprite cache builds.
+`ticks` counts scheduler callbacks during the reporting interval.
+`xi2=true` indicates XInput2 support. `petLayerHits` counts reused CRT layers.
 The profiler is **off by default** and does not change saved settings.
 If the terminal is closed, this temporary attached profiling process may
 exit; use the documented `setsid -f` restart afterward.
@@ -278,3 +281,23 @@ recalibration. Actual CPU savings still need measurement on the Arch laptop.
 Idle breathing preserves its six-phase timing and ±1px positions, but
 transitions between identical 0px positions no longer cause redundant
 full-frame renders.
+
+## v0.6.5 — event-driven activity and idle timing
+
+- XInput2 reports new presses through the Qt event loop. The reaction
+  receives only a count. Turning it off removes the subscription and
+  leaves the calibration shortcut available. Older servers without XI2
+  retain the keymap fallback only while typing reactions are enabled.
+- MPRIS discovery runs once when enabled. The widget follows player
+  arrivals, departures and playback changes asynchronously. Any playing
+  player enables music. Typing still takes priority for 950 ms.
+- Live animations keep the 40 ms tick. Between stories the next visible
+  breath, minute, CRT effect or workspace check determines the next wake.
+  A window covering the widget never pauses it, even at full screen.
+- The perspective cache updates changed 16×16 source tiles. Up to eight
+  stationary CRT pet layers are reused across repeated poses.
+
+The opt-in integration suite also needs Xvfb, D-Bus, the Qt Test module
+and the XTest development library. Run `ctest --test-dir build -R activity-events -V`
+after building with `-DCRT_XFWM4_INTEGRATION_TEST=ON`. CTest starts the
+input and playback checks on a private X display and session bus.
