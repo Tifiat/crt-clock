@@ -18,6 +18,8 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test core logic
         run: ctest --test-dir build -R core-geometry-and-pet --output-on-failure
+      - name: Test typing, MPRIS and quiet frames on a private X display
+        run: ctest --test-dir build -R activity-events --verbose --output-on-failure
       - name: Test XFWM4 calibration across 4 X11 workspaces
         run: |
           xvfb-run -a dbus-run-session -- bash -c '
@@ -27,7 +29,7 @@ jobs:
               sleep 0.25
             done
             wmctrl -n 4
-            ctest --test-dir build -R workspace-xfwm4 --verbose --output-on-failure || {
+            ctest --test-dir build -R workspace-xfwm4 --output-on-failure || {
               cat /tmp/crt-xfwm4.log
               exit 1
             }

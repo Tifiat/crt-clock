@@ -32,4 +32,15 @@ if(CRT_XFWM4_INTEGRATION_TEST)
     target_include_directories(crt-clock-workspace-tests PRIVATE src)
     target_link_libraries(crt-clock-workspace-tests PRIVATE Qt6::Widgets X11::X11)
     add_test(NAME workspace-xfwm4 COMMAND crt-clock-workspace-tests)
+
+    # Synthetic key events and fake players must stay on a private display and bus.
+    find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
+    find_package(X11 REQUIRED COMPONENTS Xtst)
+    add_executable(crt-clock-activity-tests tests/activity_test.cpp)
+    set_target_properties(crt-clock-activity-tests PROPERTIES AUTOMOC ON)
+    target_link_libraries(crt-clock-activity-tests PRIVATE crt-activity Qt6::Test X11::Xtst X11::X11)
+    add_dependencies(crt-clock-activity-tests crt-clock)
+    add_test(NAME activity-events COMMAND xvfb-run -a dbus-run-session --
+        ${CMAKE_COMMAND} -E env CRT_ISOLATED_XVFB=1 $<TARGET_FILE:crt-clock-activity-tests>)
+    set_tests_properties(activity-events PROPERTIES TIMEOUT 45)
 endif()
