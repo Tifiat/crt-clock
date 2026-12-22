@@ -1,12 +1,12 @@
 # Maintainer: Tifiat
 pkgname=crt-clock-git
-pkgver=0.6.4.r16.gca8ca82
+pkgver=0.6.5.r1
 pkgrel=1
 pkgdesc='Perspective-mapped CRT clock with an animated ASCII companion for X11 (Git)'
 arch=('x86_64')
 url='https://github.com/Tifiat/crt-clock'
 license=('MIT')
-depends=('qt6-base' 'libx11')
+depends=('qt6-base' 'libx11' 'libxi')
 makedepends=('cmake' 'git')
 provides=('crt-clock')
 conflicts=('crt-clock')

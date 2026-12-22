@@ -1,19 +1,19 @@
 # Maintainer: Tifiat
 pkgname=crt-clock
-pkgver=0.6.4.r1
+pkgver=0.6.5.r1
 pkgrel=1
 pkgdesc="Lightweight Qt6 perspective clock and animated ASCII companion for XFCE/X11"
 arch=('x86_64')
 url='https://github.com/Tifiat/crt-clock'
 license=('MIT')
-depends=('qt6-base' 'libx11')
+depends=('qt6-base' 'libx11' 'libxi')
 makedepends=('cmake' 'gcc' 'git')
 source=("crt-clock::git+https://github.com/Tifiat/crt-clock.git#branch=main")
 sha256sums=('SKIP')
 
 pkgver() {
   cd "$srcdir/crt-clock"
-  printf '0.6.4.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  printf '0.6.5.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {

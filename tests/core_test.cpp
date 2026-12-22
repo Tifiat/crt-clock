@@ -10,6 +10,7 @@
 #include <iostream>
 #include <vector>
 #include "pet_animation.hpp"
+#include "frame_schedule.hpp"
 #include "pet_poses.hpp"
 #include "pet_render.hpp"
 #include "pet_sprite_cache.hpp"
@@ -40,6 +41,46 @@ int main(int argc, char **argv) {
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
+
+    // Check both the earliest visible displacement and the absence of
+    // redundant wakeups, including fractional milliseconds at odd speeds.
+    for (int speed : {50, 73, 100, 137, 180}) {
+        for (qint64 now = 0; now < 15000; ++now) {
+            const auto deadline = crt::nextBreathMs(now, speed);
+            auto offset = [speed](qint64 ms) {
+                return pet::breathOffset(int((ms * speed / 100 / 380) % 6));
+            };
+            require(deadline > now && offset(deadline) != offset(now) &&
+                    offset(deadline - 1) == offset(now), "breathing deadline skipped a change");
+        }
+    }
+    {
+        pet::Animator resting;
+        auto next = [&](qint64 now, qint64 wall, bool live = false) {
+            return crt::nextTickMs(resting, now, wall, live, 9000, 0, 0);
+        };
+        require(next(0, 0) == 760 && next(760, 760) == 1140,
+                "do not tick every 40ms in a quiet gap");
+        require(next(0, 59997) == 3 && next(0, 59999) == 1,
+                "a minute boundary must wake the clock");
+        require(next(0, 0, true) == 40, "moving overlays need the original tick");
+        require(crt::nextTickMs(resting, 0, 0, false, 3000, 122, 91) == 91 &&
+                crt::nextTickMs(resting, 0, 0, false, 3000, 82, 91) == 82 &&
+                crt::nextTickMs(resting, 0, 0, false, 62, 82, 91) == 62,
+                "CRT effects and workspace checks must wake at their deadlines");
+        require(next(8495, 8495) == 8500, "sleep crossed the next idle story");
+        int wakes = 0;
+        for (qint64 now = 0; now < 6000; now = next(now, now)) ++wakes;
+        require(wakes < 15, "resting timer still wakes at animation frequency");
+        resting.previewIdle(pet::IdleAction::Patrol, 0);
+        require(next(0, 0) == 40, "idle previews need normal animation cadence");
+        resting.advance(75, true, true);
+        require(resting.activity() == pet::Activity::Typing && next(75, 75) == 115,
+                "typing must preempt music and previews");
+        resting.advance(1050, false, true);
+        require(resting.activity() == pet::Activity::Music && next(1050, 1050) == 1090,
+                "music must resume when typing ends");
+    }
     const QString original = QStringLiteral("(づ｡◕‿‿◕｡)づ");
     require(pet::frame(pet::F00).line == original, "original face must be retained");
     require(pet::kFrontColumns == 10 && pet::kBackColumns == 11,

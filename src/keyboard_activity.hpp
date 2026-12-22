@@ -1,20 +1,19 @@
 #pragma once
-#include <QtGlobal>
 #include <functional>
 #include <memory>
 
-// X11 only. Detects "a key was newly pressed" without recording keys or text.
-// A single global shortcut opens calibration; no root privileges required.
+// X11 activity only. The animation receives a count, never keys or text.
+// The calibration shortcut remains available with the reaction disabled.
 class KeyboardActivity {
 public:
-    explicit KeyboardActivity(std::function<void()> calibrationCallback);
+    KeyboardActivity(std::function<void()> calibrate,
+                     std::function<void(unsigned)> presses);
     ~KeyboardActivity();
     KeyboardActivity(const KeyboardActivity &) = delete;
     KeyboardActivity &operator=(const KeyboardActivity &) = delete;
 
-    void poll(qint64 monotonicMs, bool enabled = true);
-    bool recentlyTyping(qint64 monotonicMs) const;
-    quint64 pressCount() const;
+    void setEnabled(bool enabled);
+    [[nodiscard]] bool usesXInput2() const;
 
 private:
     struct Impl;

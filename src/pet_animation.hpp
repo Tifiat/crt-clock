@@ -519,6 +519,7 @@ public:
     [[nodiscard]] bool idleResting() const {
         return activity_ == Activity::Idle && story_.isEmpty();
     }
+    [[nodiscard]] qint64 nextIdleStoryMs() const { return idleDue_; }
     [[nodiscard]] bool idleBreathing() const {
         // A faint 1px breath in long still frames, but no breathing on
         // retreat, walking, disappearing, returning or during gift effects.

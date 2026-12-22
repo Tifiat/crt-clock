@@ -2,11 +2,8 @@
 #include <QColor>
 #include <QDateTime>
 #include <QDebug>
-#include <QDBusConnection>
-#include <QDBusConnectionInterface>
-#include <QDBusMessage>
-#include <QDBusReply>
-#include <QDBusVariant>
+#include "playback_monitor.hpp"
+#include "frame_schedule.hpp"
 #include <QDialog>
 #include <QFormLayout>
 #include <QSlider>
@@ -27,8 +24,6 @@
 #include <QLocale>
 #include <QLineF>
 #include <QPainterPath>
-#include <QTimer>
-#include <array>
 #include <memory>
 #include <functional>
 #include "pet_animation.hpp"
@@ -413,28 +408,6 @@ private:
     quint64 clockBuilds_ = 0;
 };
 
-// Read only the playback state over MPRIS; never capture audio or sound.
-bool musicIsPlaying() {
-    auto *iface = QDBusConnection::sessionBus().interface();
-    if (!iface) return false;
-    const QDBusReply<QStringList> services = iface->registeredServiceNames();
-    if (!services.isValid()) return false;
-    for (const QString &name : services.value()) {
-        if (!name.startsWith("org.mpris.MediaPlayer2.")) continue;
-        QDBusMessage request = QDBusMessage::createMethodCall(
-            name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get");
-        request << QStringLiteral("org.mpris.MediaPlayer2.Player")
-                << QStringLiteral("PlaybackStatus");
-        QDBusMessage reply = QDBusConnection::sessionBus().call(request, QDBus::Block, 200);
-        if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) continue;
-        const QVariant status = reply.arguments().first();
-        if (status.canConvert<QDBusVariant>()
-            && status.value<QDBusVariant>().variant().toString() == "Playing")
-            return true;
-    }
-    return false;
-}
-
 class ClockWindow final : public QWidget {
 public:
     ClockWindow() : screen_(QGuiApplication::primaryScreen()->geometry()), cfg_(screen_) {
@@ -447,17 +420,45 @@ public:
         setMouseTracking(true);
         elapsed_.start();
         animator_.setAutonomousSpeed(cfg_.petAnimationSpeed, 0);
-        keyboard_ = std::make_unique<KeyboardActivity>([this] { edit(); });
+        keyboard_ = std::make_unique<KeyboardActivity>([this] { edit(); },
+            [this](unsigned count) {
+                if (!cfg_.typingResponse) return;
+                typingUntil_ = elapsed_.elapsed() + 950;
+                pendingPresses_ = std::min(64u, pendingPresses_ + count);
+                wake();
+            });
         scheduleNextFlicker(0);
         rippleDue_ = QRandomGenerator::global()->bounded(6500, 12000);
-        connect(&tick_, &QTimer::timeout, this, [this] { updateState(); });
-        tick_.start(40);
+        tick_.setSingleShot(true);
+        tick_.setTimerType(Qt::PreciseTimer);
+        connect(&tick_, &QTimer::timeout, this, &ClockWindow::updateState);
+        syncReactions();
         redraw();
+    }
+
+    // Coalesce bursts into one update. Never postpone an imminent frame.
+    void wake() {
+        if (!tick_.isActive() || tick_.remainingTime() > crt::frameMs)
+            tick_.start(0);
+    }
+
+    void syncReactions() {
+        keyboard_->setEnabled(cfg_.typingResponse);
+        if (!cfg_.typingResponse) {
+            typingUntil_ = 0;
+            pendingPresses_ = 0;
+        }
+        if (!cfg_.musicResponse) {
+            music_.reset();
+        } else if (!music_) {
+            music_ = std::make_unique<PlaybackMonitor>();
+            connect(music_.get(), &PlaybackMonitor::playingChanged, this, &ClockWindow::wake);
+        }
+        wake();
     }
 
     void updateState() {
         const qint64 now = elapsed_.elapsed();
-        keyboard_->poll(now, cfg_.typingResponse);
         // XFWM4 may silently move a Qt::Tool back to the active workspace,
         // particularly when a settings dialog changes window focus. Repair
         // only when the WM no longer advertises sticky/all-workspace state.
@@ -465,15 +466,10 @@ public:
             nextWorkspaceCheck_ = now + 3000;
             restoreWorkspaceStickiness();
         }
-        if (cfg_.musicResponse && now >= nextMusicCheck_) {
-            musicPlaying_ = musicIsPlaying();
-            nextMusicCheck_ = now + 3000;
-        } else if (!cfg_.musicResponse) {
-            musicPlaying_ = false;
-        }
 
-        const bool typing = cfg_.typingResponse && keyboard_->recentlyTyping(now);
-        bool dirty = animator_.advance(now, typing, cfg_.musicResponse && musicPlaying_);
+        const bool typing = cfg_.typingResponse && now < typingUntil_;
+        const bool playing = music_ && music_->playing();
+        bool dirty = animator_.advance(now, typing, playing);
         const bool joyful = cfg_.pet == QStringLiteral("(づ｡◕‿‿◕｡)づ") &&
                            pet::hasJoyfulEyes(pet::frame(animator_.pose()));
         dirty = joyTail_.advance(now, joyful, cfg_.petAnimationSpeed) || dirty;
@@ -488,24 +484,15 @@ public:
         // Keep the +/-1px breath even during long stationary idle expressions.
         // No idle stripes: thin trails are reserved for flying/exploding gifts.
         const int nextBreathPhase = animator_.idleBreathing()
-            ? int(((now * qint64(cfg_.petAnimationSpeed) / 100) / 380) % 6) : -1;
+            ? crt::breathPhase(now, cfg_.petAnimationSpeed) : -1;
         // Phases 0, 1, 3 and 4 have the same 0px position. Keep the
         // six-step timing, but skip the two invisible repaint transitions.
         if (pet::breathOffset(nextBreathPhase) !=
             pet::breathOffset(idleBreathPhase_))
             dirty = true;
         idleBreathPhase_ = nextBreathPhase;
-        const quint64 count = keyboard_->pressCount();
-        if (count > keyPressCount_) {
-            // Each detected press creates one decorative glyph, not the typed
-            // character. Respect the user's typing-response toggle.
-            if (cfg_.typingResponse) {
-                const quint64 newPresses = std::min<quint64>(count - keyPressCount_, 64);
-                for (quint64 i = 0; i < newPresses; ++i)
-                    matrix_.addPress(now);
-            }
-            keyPressCount_ = count;
-        }
+        for (unsigned i = 0; i < pendingPresses_; ++i) matrix_.addPress(now);
+        pendingPresses_ = 0;
         if (matrix_.advance(now, typing)) {
             rebuildMatrix();
             update();
@@ -532,10 +519,11 @@ public:
 
         // One local-time lookup per second. An epoch-second change also
         // catches clock corrections and resume, even after a long suspend.
-        const qint64 second = QDateTime::currentSecsSinceEpoch();
+        const qint64 wallMs = QDateTime::currentMSecsSinceEpoch();
+        const qint64 second = wallMs / 1000;
         if (second != lastSecond_) {
             lastSecond_ = second;
-            const auto minute = localMinute(QDateTime::currentDateTime());
+            const auto minute = localMinute(QDateTime::fromMSecsSinceEpoch(wallMs));
             if (minute != lastMinute_) {
                 lastMinute_ = minute;
                 dirty = true;
@@ -551,6 +539,7 @@ public:
             update();
         }
         if (dirty) redraw();
+        if (profileEnabled_) ++ticks_;
         if (profileEnabled_ && now >= nextProfileReport_) {
             nextProfileReport_ = now + 6000;
             const auto mean = [](quint64 total, quint64 count) {
@@ -558,6 +547,8 @@ public:
             };
             qInfo().nospace()
                 << "[crt-clock perf] redraws=" << renders_
+                << " ticks=" << ticks_
+                << " xi2=" << keyboard_->usesXInput2()
                 << " avgCanvasMs=" << mean(renderTimeNs_, renders_)
                 << " paints=" << paints_
                 << " avgPaintMs=" << mean(paintTimeNs_, paints_)
@@ -570,9 +561,19 @@ public:
                 << " clockBuilds=" << canvas_.clockBuildCount()
                 << " petLayerHits=" << canvas_.layerHits()
                 << " cachedSpritesBuilt=" << canvas_.spriteBuildCount();
-            renders_ = paints_ = matrixRebuilds_ = warpRebuilds_ = 0;
+            ticks_ = renders_ = paints_ = matrixRebuilds_ = warpRebuilds_ = 0;
             renderTimeNs_ = paintTimeNs_ = warpTimeNs_ = 0;
         }
+
+        // A transparent terminal can cover the entire widget. Scheduling
+        // depends only on the animation and clock, never window coverage.
+        const bool live = playing || matrix_.active() || rippleStart_ >= 0 ||
+                          (cfg_.flickerFrequency > 0 && flickerStart_ >= 0);
+        const qint64 due = crt::nextTickMs(animator_, now, wallMs, live, nextWorkspaceCheck_,
+            cfg_.flickerFrequency > 0 ? flickerDue_ : 0,
+            cfg_.rippleStrength > 0 ? rippleDue_ : 0);
+        // Subtract time spent rendering so a slow machine keeps its cadence.
+        tick_.start(int(std::max<qint64>(1, due - elapsed_.elapsed())));
     }
 
     void start() { editing_ = false; applyMode(); }
@@ -621,6 +622,7 @@ public:
             } else return;
             musicStreamPhase_ = -1;
             idleBreathPhase_ = -1;
+            wake();
             redraw();
         });
     }
@@ -628,6 +630,7 @@ public:
     void stopAnimationPreview() {
         ++previewSerial_;
         animator_.stopPreview(elapsed_.elapsed());
+        wake();
         redraw();
     }
 
@@ -670,6 +673,7 @@ public:
             form->addRow(label, row);
             connect(slider, &QSlider::valueChanged, dialog, [this, setter, value](int n) {
                 setter(cfg_, n);
+                wake();
                 value->setText(QString::number(n));
                 redraw();
             });
@@ -784,6 +788,10 @@ public:
         connect(buttons, &QDialogButtonBox::rejected, dialog, [this, dialog, before] {
             cfg_ = before;
             animator_.setAutonomousSpeed(cfg_.petAnimationSpeed, elapsed_.elapsed());
+            flickerStart_ = -1;
+            clockIntensity_ = 1.0;
+            scheduleNextFlicker(elapsed_.elapsed());
+            syncReactions();
             redraw();
             dialog->reject();
         });
@@ -849,6 +857,7 @@ public:
         connect(speed, &QSlider::valueChanged, dialog, [this, speedValue](int percent) {
             cfg_.petAnimationSpeed = percent;
             animator_.setAutonomousSpeed(percent, elapsed_.elapsed());
+            wake();
             speedValue->setText(QString::number(percent) + "%");
             redraw();
         });
@@ -859,7 +868,7 @@ public:
         form->addRow(music);
         connect(music, &QCheckBox::toggled, dialog, [this](bool value) {
             cfg_.musicResponse = value;
-            if (!value) musicPlaying_ = false;
+            syncReactions();
             redraw();
         });
         auto *typing = new QCheckBox(QStringLiteral("Реагировать на печать (высший приоритет)"),
@@ -868,6 +877,7 @@ public:
         form->addRow(typing);
         connect(typing, &QCheckBox::toggled, dialog, [this](bool value) {
             cfg_.typingResponse = value;
+            syncReactions();
             redraw();
         });
         body->addWidget(controls);
@@ -971,6 +981,7 @@ public:
             cfg_.petAnimationSpeed = previousSpeed;
             cfg_.musicResponse = previousMusic;
             cfg_.typingResponse = previousTyping;
+            syncReactions();
             animator_.setAutonomousSpeed(previousSpeed, elapsed_.elapsed());
             stopAnimationPreview();
             dialog->reject();
@@ -1299,11 +1310,12 @@ private:
     QTimer tick_;
     QElapsedTimer elapsed_;
     std::unique_ptr<KeyboardActivity> keyboard_;
+    std::unique_ptr<PlaybackMonitor> music_;
     pet::Animator animator_;
     QPointF last_;
     int selected_ = -1;
-    quint64 keyPressCount_ = 0;
-    qint64 nextMusicCheck_ = 0;
+    unsigned pendingPresses_ = 0;
+    qint64 typingUntil_ = 0;
     qint64 nextWorkspaceCheck_ = 0;
     qint64 rippleDue_ = 10000;
     qint64 rippleStart_ = -1;
@@ -1311,7 +1323,6 @@ private:
     qint64 flickerStart_ = -1;
     double clockIntensity_ = 1.0;
     qint64 lastMinute_ = -1, lastSecond_ = -1;
-    bool musicPlaying_ = false;
     int musicStreamPhase_ = -1;
     int idleBreathPhase_ = -1;
     QDialog *settingsWindow_ = nullptr;
@@ -1321,6 +1332,7 @@ private:
     const bool legacyPerspective_ =
         qEnvironmentVariableIsSet("CRT_CLOCK_LEGACY_PERSPECTIVE");
     qint64 nextProfileReport_ = 6000;
+    quint64 ticks_ = 0;
     quint64 renders_ = 0;
     quint64 paints_ = 0;
     quint64 matrixRebuilds_ = 0;
