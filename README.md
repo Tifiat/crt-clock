@@ -17,13 +17,18 @@ Designed for **Arch Linux + XFCE (X11)**. No Electron, browser, or GPU shader re
 ## Install (Arch Linux)
 
 ```bash
-git clone https://github.com/Tifiat/crt-clock.git
-cd crt-clock
-makepkg -si
-crt-clock
+(
+  build=$(mktemp -d) &&
+  cd "$build" &&
+  curl -fLO https://raw.githubusercontent.com/Tifiat/crt-clock/main/PKGBUILD &&
+  makepkg -si
+) &&
+setsid -f crt-clock </dev/null >/dev/null 2>&1
 ```
 
-Requires Qt 6, X11 and `libxi`. On Arch, `makepkg -si` installs the missing dependencies.
+Run this as your regular user with `base-devel`, `git` and `curl` installed.
+The recipe fetches the source from `main`. On Arch, `makepkg -si` installs
+missing dependencies including Qt 6, X11 and `libxi`.
 
 ## AUR package (maintainer publication)
 
@@ -64,16 +69,22 @@ To launch the widget at login, enable **Start CRT Clock automatically at login**
 ## Update
 
 ```bash
-cd ~/crt-clock &&
-git stash push -m "local PKGBUILD" -- PKGBUILD &&
-git pull --ff-only &&
-makepkg -Cfsi &&
+(
+  build=$(mktemp -d) &&
+  cd "$build" &&
+  curl -fLO https://raw.githubusercontent.com/Tifiat/crt-clock/main/PKGBUILD &&
+  makepkg -si
+) &&
 crt-clock --quit &&
 sleep 1 &&
 setsid -f crt-clock </dev/null >/dev/null 2>&1
 ```
 
-The `stash` step saves any local `PKGBUILD` edits, including version changes from `makepkg`. The update uses the repository version. Your edits stay in the stash. Restart the widget after installation (also after adding new system fonts); calibration and configuration are retained. **Do not** run `crt-clock &` and close the terminal: a shell/terminal hangup can terminate the widget. `setsid -f` starts it in an independent session. For automatic startup, enable the XDG autostart checkbox in CRT Settings.
+The build runs in a fresh temporary directory. It leaves local clones,
+settings and calibration intact and only restarts after installation
+succeeds. Avoid running `makepkg -C` in the repository root because its
+default clean step can remove the project's own `src/` directory.
+For automatic startup, enable the XDG autostart checkbox in CRT Settings.
 
 A gift preview plays once in the **already running** widget through its
 single-instance IPC. It does not alter calibration/settings and does not need
